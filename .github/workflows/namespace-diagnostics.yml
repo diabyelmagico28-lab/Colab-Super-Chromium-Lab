@@ -94,7 +94,7 @@ jobs:
           echo "COLAB_BROWSER_USE_CHROME=$COLAB_BROWSER_USE_CHROME"
           log="$RUNNER_TEMP/live.log"
           sudo bash deploy/browser-v5/install.sh
-          runuser(){ sudo -u runner -g colab-browser /usr/bin/env -i HOME="$HOME" PATH="$PATH" COLAB_BROWSER_USE_CHROME="$COLAB_BROWSER_USE_CHROME" RUN_LIVE_TESTS=1 ALLOW_LIVE_VISION=0 COLAB_ALLOW_GENERATION=0 PYTHONDONTWRITEBYTECODE=1 "$@"; }
+          runuser(){ sudo /usr/bin/setpriv --reuid=runner --regid=colab-browser --clear-groups --no-new-privs /usr/bin/env -i LD_LIBRARY_PATH="$LD_LIBRARY_PATH" HOME="$HOME" PATH="$PATH" COLAB_BROWSER_USE_CHROME="$COLAB_BROWSER_USE_CHROME" RUN_LIVE_TESTS=1 ALLOW_LIVE_VISION=0 COLAB_ALLOW_GENERATION=0 PYTHONDONTWRITEBYTECODE=1 "$@"; }
           cat > "$RUNNER_TEMP/probe.py" <<'PY'
           from backend.advanced_browser import isolated_launcher
           from playwright.sync_api import sync_playwright
@@ -112,11 +112,11 @@ jobs:
               browser.close()
           PY
           diagnostics(){
-            sudo journalctl --no-pager -o cat -u 'colab-browser*' | grep -E 'V5 |Failed|failed|Error:|denied|unshare:|setpriv:|exited|not permitted' | cut -c1-200 || true
+            sudo journalctl --no-pager -o cat -u 'colab-browser*' | grep -E 'V5 |Failed|failed|Error:|Exception:|^Assertion|denied|unshare:|setpriv:|exited|not permitted' | cut -c1-200 || true
           }
           trap 'diagnostics; cat "$GITHUB_STEP_SUMMARY"' EXIT
           if ! runuser python -B - < "$RUNNER_TEMP/probe.py" > "$log" 2>&1; then
-            grep -E 'Error:|Exception:|^Assertion' "$log" | cut -c1-160 || true
+            grep -E 'Error:|Exception:|^Assertion|Exception:|^Assertion' "$log" | cut -c1-160 || true
             echo 'SKIPPED: application preflight unavailable.' >> "$GITHUB_STEP_SUMMARY"
             exit 2
           fi
@@ -124,7 +124,7 @@ jobs:
           rc=0
           runuser python -B tests/live_lab/dynamic_browser_lab.py > "$log" 2>&1 || rc=$?
           echo "Lab exit code: $rc"
-          grep -E '^(PASSED |SKIPPED |Network namespace|.*Error:|.*IsolationUnavailable:)' "$log" | cut -c1-180 || true
+          grep -E '^(PASSED |SKIPPED |Network namespace|.*Error:|Exception:|^Assertion|.*IsolationUnavailable:)' "$log" | cut -c1-180 || true
           sudo aa-status --enabled
           test "$(sysctl -n kernel.apparmor_restrict_unprivileged_userns)" = 1
           if grep -Eq 'SKIPPED full Chromium|IsolationUnavailable:' "$log"; then
