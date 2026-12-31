@@ -138,6 +138,8 @@ jobs:
           args=[x for x in args if not x.startswith('--user-data-dir=')]
           os.dup2(0,3)
           os.dup2(1,4)
+          os.set_blocking(3,True)
+          os.set_blocking(4,True)
           p=subprocess.Popen(['/opt/google/chrome/chrome','--user-data-dir=/tmp/v5']+args,pass_fds=(3,4),stdin=subprocess.DEVNULL,stdout=subprocess.DEVNULL,env={'PATH':'/usr/bin:/bin','HOME':'/tmp','TMPDIR':'/tmp','LANG':'C.UTF-8'})
           for fd in (0,1,3,4): os.close(fd)
           rc=p.wait()
@@ -145,12 +147,14 @@ jobs:
           sys.exit(rc if rc>=0 else 128-rc)
           PY
           chmod 644 "$root/check.py"
+          find "$root" -type d -exec chmod 755 {} +
           sudo chown -R root:root "$root"
           cat > "$base/launch" <<'SH'
           #!/bin/bash
           set -euo pipefail
           unit="v5-$PPID-$$"
           echo "$unit" >> "$V5/units"
+          echo "V5 launch" >> "$V5/trace"
           exec sudo -n systemd-run --unit="$unit" --quiet --wait --collect --pipe --service-type=exec \
            -p RootDirectory="$V5_ROOT" -p MountAPIVFS=yes \
            -p 'BindReadOnlyPaths=/usr /opt/google/chrome /etc/fonts /etc/ssl/certs /etc/ld.so.cache /etc/passwd /etc/group' \
@@ -198,10 +202,13 @@ jobs:
           touch "$base/trace" "$base/units"
           audit(){
             guard
+            echo "V5 services $(wc -l < "$base/units")"
+            grep -E '(^playwright\..*Error:|^.*\[err\]|^.*process did exit|^.*status=[0-9]+|^.*(failed|Failed|denied|not found|not permitted|No such file|timed out|Unknown option|invalid|Invalid|error:|Error:))' "$log" "$base/trace" | grep -ivE 'token|cookie|authorization|secret|launching>|password|gh[pousr]_' | sed -E 's~^.*(log|trace):~V5 info ~;s~/tmp/[^ :]+~TEMP~g' | cut -c1-250 | head -15 || true
             grep -E '^(V5 |unshare:|setpriv:|newuidmap:|newgidmap:|Failed to |mount:|systemd-run:|sudo:|Traceback|[A-Za-z]+Error:|.*FATAL:)' "$base/trace" | cut -c1-280 || true
             grep -E '^(PASSED |SKIPPED |V5 status|Network namespace probe exit=|AssertionError|[A-Za-z]+Error:)' "$log" | cut -c1-180 || true
             while read -r unit; do
               [[ "$unit" =~ ^v5-[0-9]+-[0-9]+$ ]] || exit 1
+              sudo journalctl -u "$unit.service" --no-pager -o cat | grep -E 'Failed|exited|failed|[Pp]ermission denied' | grep -v 'command line' | sed 's/^/V5 unit /' | cut -c1-150 || true
               if systemctl is-active --quiet "$unit.service"; then echo 'FAILED: service still running' >> "$GITHUB_STEP_SUMMARY"; exit 1; fi
             done < "$base/units"
           }
