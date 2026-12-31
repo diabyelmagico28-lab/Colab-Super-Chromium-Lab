@@ -31,7 +31,7 @@ jobs:
           printf 'Candidate branch verified: %s %s\n' "$candidate_ref" "$expected"
 
       - name: Checkout audited candidate (read only)
-        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
           repository: diabyelmagico28-lab/Colab-super
           ref: b6ab73a78fb642f800282f2fd014467dff62ce1d
@@ -41,7 +41,7 @@ jobs:
         shell: bash
         run: test "$(git rev-parse HEAD)" = "$AUDITED_SHA"
 
-      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6.3.0
         with:
           python-version: '3.12'
 
@@ -91,7 +91,8 @@ jobs:
         run: |
           set -euo pipefail
           log="$(mktemp "$RUNNER_TEMP/chromium-live.XXXXXX")"
-          trap 'rm -f "$log"' EXIT
+          trap 'rm -f "$log"; echo "Step Summary follows"; cat "$GITHUB_STEP_SUMMARY"' EXIT
+          start=$(date +%s)
           chrome=""
           # GitHub-hosted Ubuntu runners include Chromium and Google Chrome.
           # Prefer actual non-Snap Chromium binaries, then Google's compatible
@@ -111,11 +112,11 @@ jobs:
             chrome="$resolved"
           }
           for candidate in \
+            /opt/google/chrome/chrome \
             /usr/local/share/chromium/chrome-linux/chrome \
             /usr/lib/chromium/chromium \
             "$(command -v chromium || true)" \
             "$(command -v chromium-browser || true)" \
-            /opt/google/chrome/chrome \
             "$(command -v google-chrome-stable || true)" \
             "$(command -v google-chrome || true)"; do
             if choose_browser "$candidate"; then break; fi
@@ -141,6 +142,7 @@ jobs:
           set -e
           grep -E '^(PASSED |SKIPPED |Network namespace probe exit=|[a-zA-Z]+Error:)' "$log" | cut -c1-200 || true
           grep -Eio 'No usable sandbox|Failed to move to new namespace|Failed to unshare|Operation not permitted|SUID sandbox helper binary|Failed to create a user namespace|sandboxing failed|error while loading shared libraries|Permission denied|TargetClosedError' "$log" | sort -u || true
+          sudo journalctl -k --since "@$start" --no-pager -o cat | grep -E 'apparmor="DENIED".*comm="(chrome|chromium|bwrap|chrome-sandbox)"' | grep -Eo '(operation|comm|capname|class|profile)="[a-zA-Z0-9_./-]+"' | sort -u | sed 's/^/Browser denial /' || true
           printf 'Lab exit code: %s\n' "$rc"
           value=$(sysctl -n kernel.apparmor_restrict_unprivileged_userns)
           echo "kernel.apparmor_restrict_unprivileged_userns=$value"
@@ -179,7 +181,7 @@ jobs:
       AUDITED_SHA: b6ab73a78fb642f800282f2fd014467dff62ce1d
     steps:
       - name: Checkout audited candidate (read only)
-        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
           repository: diabyelmagico28-lab/Colab-super
           ref: b6ab73a78fb642f800282f2fd014467dff62ce1d
@@ -189,7 +191,7 @@ jobs:
         shell: bash
         run: test "$(git rev-parse HEAD)" = "$AUDITED_SHA"
 
-      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6.3.0
         with:
           python-version: '3.12'
 
