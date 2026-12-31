@@ -104,7 +104,6 @@ jobs:
             test "$value" = 1 || skip userns
           }
           guard
-          if ! command -v newuidmap >/dev/null; then sudo apt-get install -y --no-install-recommends uidmap; fi
           test -x "$COLAB_BROWSER_USE_CHROME" || skip Chrome
           echo "COLAB_BROWSER_USE_CHROME=$COLAB_BROWSER_USE_CHROME"
           echo "bwrap network probe only: $(command -v bwrap)"
@@ -119,6 +118,47 @@ jobs:
           exec "$@"
           SH
           chmod 755 "$root/mark"
+          cat > "$root/bootstrap.py" <<'PY'
+          import os,sys
+          assert os.getpid()==1 and os.getuid()==0
+          os.setgroups([])
+          ready,send=os.pipe()
+          go,release=os.pipe()
+          pid=os.fork()
+          if not pid:
+              os.close(ready)
+              os.close(release)
+              os.unshare(os.CLONE_NEWUSER)
+              os.write(send,b'R')
+              os.close(send)
+              assert os.read(go,1)==b'G'
+              os.close(go)
+              os.execv('/usr/bin/setpriv',['setpriv','--reuid=64500','--regid=64500','--clear-groups','--bounding-set=-all','--no-new-privs','/usr/bin/python3','-I','-B','/check.py',*sys.argv[1:]])
+          os.close(go)
+          os.close(send)
+          assert os.read(ready,1)==b'R'
+          os.close(ready)
+          for name in ('uid_map','gid_map'):
+              with open('/proc/%d/%s'%(pid,name),'w') as f:
+                  f.write('64500 64500 1\n')
+          print('V5 private UID/GID mapping ready',file=sys.stderr,flush=True)
+          os.set_inheritable(release,True)
+          os.execv('/usr/bin/setpriv',['setpriv','--reuid=64500','--regid=64500','--clear-groups','--bounding-set=-all','--no-new-privs','/usr/bin/python3','-I','-B','/init.py',str(release),str(pid)])
+          PY
+          cat > "$root/init.py" <<'PY'
+          import os,sys
+          assert os.getuid()==64500 and os.getpid()==1
+          fd,pid=map(int,sys.argv[1:])
+          os.write(fd,b'G')
+          os.close(fd)
+          os.close(0)
+          os.close(1)
+          while True:
+              child,st=os.wait()
+              if child==pid:
+                  sys.exit(os.waitstatus_to_exitcode(st) if os.WIFEXITED(st) else 2)
+          PY
+          chmod 644 "$root/init.py" "$root/bootstrap.py"
           cat > "$root/check.py" <<'PY'
           import os,re,socket,sys,pathlib,subprocess
           P=pathlib.Path
@@ -131,8 +171,8 @@ jobs:
           for key in ('CapEff','CapPrm','CapAmb','CapInh','CapBnd'):
               require(re.search(key+r':\s+0+\n',st),key)
           require('NoNewPrivs:\t1' in st,'nnp')
-          require(os.getpid()==1 and os.readlink('/proc/self')=='1','pid1')
-          require(not [p for p in P('/proc').iterdir() if p.name.isdigit() and p.name!='1'],'private proc')
+          require(os.getpid()==2 and os.getppid()==1 and os.readlink('/proc/self')=='2','pid1')
+          require(not [p for p in P('/proc').iterdir() if p.name.isdigit() and p.name not in ('1','2')],'private proc')
           for ns,host in zip(['net','mnt','ipc','uts','pid','user'],sys.argv[1:7],strict=True):
               require(os.readlink('/proc/self/ns/'+ns)!=host,ns)
           require({name for _,name in socket.if_nameindex()} <= {'lo'},'interfaces')
@@ -173,9 +213,7 @@ jobs:
            -p ProtectKernelTunables=yes -p ProtectKernelModules=yes -p ProtectControlGroups=yes -p ProtectKernelLogs=yes \
            -p TasksMax=256 -p MemoryMax=2G -p CPUQuota=200% -p LimitCORE=0 -p RuntimeMaxSec=45 -p KillMode=control-group \
            /bin/sh /mark service /usr/bin/unshare --pid --fork --kill-child --mount-proc \
-           /bin/sh /mark pid /usr/bin/unshare --user --map-users=0:0:65536 --map-groups=0:0:65536 \
-           /bin/sh /mark user /usr/bin/setpriv --reuid=64500 --regid=64500 --clear-groups --bounding-set=-all --no-new-privs \
-           /bin/sh /mark unprivileged /usr/bin/python3 -I -B /check.py \
+           /bin/sh /mark pid /usr/bin/python3 -I -B /bootstrap.py \
            "$(readlink /proc/self/ns/net)" "$(readlink /proc/self/ns/mnt)" "$(readlink /proc/self/ns/ipc)" \
            "$(readlink /proc/self/ns/uts)" "$(readlink /proc/self/ns/pid)" "$(readlink /proc/self/ns/user)" "$@" \
            <&3 >&4 2>>"$V5/trace"
