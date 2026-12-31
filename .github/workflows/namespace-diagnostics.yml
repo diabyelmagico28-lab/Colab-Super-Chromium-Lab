@@ -1,4 +1,4 @@
-name: Isolated Chromium - namespace-diagnostics
+name: Chromium isolation experiment 01
 
 on:
   workflow_dispatch:
@@ -31,7 +31,7 @@ jobs:
           printf 'Candidate branch verified: %s %s\n' "$candidate_ref" "$expected"
 
       - name: Checkout audited candidate (read only)
-        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
           repository: diabyelmagico28-lab/Colab-super
           ref: b6ab73a78fb642f800282f2fd014467dff62ce1d
@@ -41,10 +41,20 @@ jobs:
         shell: bash
         run: test "$(git rev-parse HEAD)" = "$AUDITED_SHA"
 
-      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6.3.0
         with:
           python-version: '3.12'
 
+      - name: Read KVM device permissions only
+        shell: bash
+        run: |
+          id
+          if test -c /dev/kvm; then
+            ls -l /dev/kvm
+            stat /dev/kvm
+            if test -r /dev/kvm; then echo KVM_READ=yes; else echo KVM_READ=no; fi
+            if test -w /dev/kvm; then echo KVM_WRITE=yes; else echo KVM_WRITE=no; fi
+          else echo KVM_ABSENT; fi
       - name: Install existing lab dependencies
         shell: bash
         run: |
@@ -55,37 +65,44 @@ jobs:
             sudo apt-get install -y --no-install-recommends bubblewrap
           fi
 
-      - name: Diagnose namespace isolation without policy changes
+      - name: Load only Ubuntu's restricted Bubblewrap profile
         shell: bash
         run: |
           set -euo pipefail
-          test "$(id -u)" != 0
-          export LC_ALL=C
-          bwrap --version
-          for key in kernel.apparmor_restrict_unprivileged_userns kernel.unprivileged_userns_clone user.max_user_namespaces user.max_net_namespaces; do
-            echo "DIAG $key=$(sysctl -n "$key" 2>/dev/null || echo unavailable)"
-          done
-          if sudo aa-status --enabled; then echo "DIAG AppArmor enabled"; else echo "DIAG AppArmor unknown"; fi
-          sudo cat /sys/kernel/security/apparmor/profiles | grep -Ei '^(bwrap|/usr/bin/bwrap|chrome|chromium) ' | sed 's/^/DIAG profile /' || true
-          start=$(date +%s)
-          probe() {
-            local label=$1 output rc=0
-            shift
-            output=$(timeout 5 "$@" 2>&1) || rc=$?
-            printf 'DIAG %s exit=%d\n' "$label" "$rc"
-            printf '%s\n' "$output" | grep -E '^(bwrap|unshare): [a-zA-Z0-9 .,:_()-]+$' | cut -c1-200 | sed 's/^/DIAG /' || true
+          skip() { echo "SKIPPED: $1" | tee -a "$GITHUB_STEP_SUMMARY"; exit 2; }
+          guard() {
+            sudo aa-status --enabled || skip 'AppArmor not available.'
+            value=$(sysctl -n kernel.apparmor_restrict_unprivileged_userns)
+            echo "kernel.apparmor_restrict_unprivileged_userns=$value"
+            test "$value" = 1 || skip 'Required user namespace restriction absent.'
           }
-          probe user unshare --user --map-root-user /bin/true
-          probe user_net unshare --user --map-root-user --net /bin/true
-          probe original bwrap --unshare-net --ro-bind / / -- /bin/true
-          sudo journalctl -k --since "@$start" --no-pager -o cat | grep -E 'apparmor="DENIED".*comm="(unshare|bwrap)"' | grep -Eo '(operation|comm|capname|class|profile)="[a-zA-Z0-9_./-]+"' | sort -u | sed 's/^/DIAG denied /' || true
+          guard
+          test "$(id -u)" != 0 || skip 'Non-root runner required.'
+          echo "bwrap path: $(readlink -f "$(command -v bwrap)")"
+          bwrap --version
+          work=$(mktemp -d)
+          trap 'rm -rf "$work"' EXIT
+          cd "$work"
+          sudo apt-get update -qq
+          apt-get download apparmor-profiles || skip 'Ubuntu profile package unavailable.'
+          dpkg-deb -x ./apparmor-profiles_*.deb ./package
+          profile=package/usr/share/apparmor/extra-profiles/bwrap-userns-restrict
+          test -f "$profile" && test ! -L "$profile" || skip 'Restricted profile missing.'
+          sha256sum "$profile"
+          sudo apparmor_parser -a "$profile" || skip 'Official restricted profile could not be added.'
+          guard
+          rc=0
+          bwrap --unshare-net --ro-bind / / -- /bin/true || rc=$?
+          echo "Network namespace probe exit=$rc"
+          test "$rc" = 0 || skip 'Network isolation unavailable under the restricted profile.'
 
       - name: Run only the isolated dynamic Chromium lab
         shell: bash
         run: |
           set -euo pipefail
           log="$(mktemp "$RUNNER_TEMP/chromium-live.XXXXXX")"
-          trap 'rm -f "$log"' EXIT
+          trap 'rm -f "$log"; echo "Step Summary follows"; cat "$GITHUB_STEP_SUMMARY"' EXIT
+          start=$(date +%s)
           chrome=""
           # GitHub-hosted Ubuntu runners include Chromium and Google Chrome.
           # Prefer actual non-Snap Chromium binaries, then Google's compatible
@@ -105,11 +122,11 @@ jobs:
             chrome="$resolved"
           }
           for candidate in \
+            /opt/google/chrome/chrome \
             /usr/local/share/chromium/chrome-linux/chrome \
             /usr/lib/chromium/chromium \
             "$(command -v chromium || true)" \
             "$(command -v chromium-browser || true)" \
-            /opt/google/chrome/chrome \
             "$(command -v google-chrome-stable || true)" \
             "$(command -v google-chrome || true)"; do
             if choose_browser "$candidate"; then break; fi
@@ -129,12 +146,62 @@ jobs:
             echo 'bwrap path: unavailable'
             echo 'bwrap version: unavailable'
           fi
+          status_dir=$(mktemp -d "$RUNNER_TEMP/status.XXXXXXXX")
+          export BWRAP_STATUS_DIR="$status_dir"
+          cat > "$status_dir/bwrap" <<'SH'
+          #!/bin/bash
+          set -eu
+          for arg in "$@"; do
+            if [[ "$arg" == "$COLAB_BROWSER_USE_CHROME" ]]; then
+              exec 9>>"$BWRAP_STATUS_DIR/status.ndjson"
+              exec /usr/bin/bwrap --json-status-fd 9 "$@"
+            fi
+          done
+          exec /usr/bin/bwrap "$@"
+          SH
+          chmod 700 "$status_dir/bwrap"
+          if /usr/bin/bwrap --help 2>&1 | grep -q -- '--json-status-fd'; then
+            export PATH="$status_dir:$PATH"
+          fi
+          export DEBUG=pw:browser
           set +e
-          python tests/live_lab/dynamic_browser_lab.py 2>&1 | tee "$log"
+          python tests/live_lab/dynamic_browser_lab.py > "$log" 2>&1
           rc=${PIPESTATUS[0]}
           set -e
+          python - "$log" "$status_dir/status.ndjson" <<'PY'
+          import json,re,sys,pathlib
+          status=pathlib.Path(sys.argv[2])
+          if status.exists():
+              for line in status.read_text().splitlines():
+                  data=json.loads(line)
+                  if type(data.get('exit-code')) is int: print('Chrome child exit-code=',data['exit-code'])
+          else: print('Chrome child exit-code unavailable')
+          seen=set()
+          for row in pathlib.Path(sys.argv[1]).read_text(errors="replace").splitlines():
+              if '[err]' not in row: continue
+              line=row.split('[err]',1)[1].strip()
+              if not re.search(r'FATAL:|[Ss]andbox|namespace|Operation not permitted|Permission denied|^bwrap:|zygote_host',line): continue
+              if re.search(r'(?i)bearer|github_pat|gh[pousr]_|key=|token|secret|password|cookie|authorization|/home/|/tmp/|--remote-debug',line): continue
+              if not line.isprintable() or line in seen: continue
+              seen.add(line)
+              print('Chrome stderr:',line[:1200])
+          PY
+          rm -rf -- "$status_dir"
+          grep -E '^(PASSED |SKIPPED |Network namespace probe exit=|[a-zA-Z]+Error:)' "$log" | cut -c1-200 || true
+          grep -Eio 'No usable sandbox|Failed to move to new namespace|Failed to unshare|Operation not permitted|SUID sandbox helper binary|Failed to create a user namespace|sandboxing failed|error while loading shared libraries|Permission denied|TargetClosedError' "$log" | sort -u || true
+          sudo journalctl -k --since "@$start" --no-pager -o cat | grep -E 'apparmor="DENIED".*comm="(chrome|chromium|bwrap|chrome-sandbox)"' | grep -Eo '(operation|comm|capname|class|profile)="[a-zA-Z0-9_./-]+"' | sort -u | sed 's/^/Browser denial /' || true
           printf 'Lab exit code: %s\n' "$rc"
+          value=$(sysctl -n kernel.apparmor_restrict_unprivileged_userns)
+          echo "kernel.apparmor_restrict_unprivileged_userns=$value"
+          if ! sudo aa-status --enabled || test "$value" != 1; then
+            echo 'SKIPPED: AppArmor invariant missing.' >> "$GITHUB_STEP_SUMMARY"
+            exit 2
+          fi
           if (( rc != 0 )); then
+            if grep -Eqi 'No usable sandbox|Failed to move to new namespace|Failed to unshare|bwrap: .*Operation not permitted|SUID sandbox helper binary|Failed to create a user namespace|sandboxing failed|error while loading shared libraries' "$log"; then
+              echo 'SKIPPED: Chromium sandbox or executable unavailable. Not passed.' >> "$GITHUB_STEP_SUMMARY"
+              exit 2
+            fi
             echo 'FAILED: Chromium lab returned nonzero.' >> "$GITHUB_STEP_SUMMARY"
             exit "$rc"
           fi
@@ -153,3 +220,4 @@ jobs:
             fi
           done
           echo 'PASSED: isolated Chromium lab; actual Vision provider SKIPPED by design.' >> "$GITHUB_STEP_SUMMARY"
+
