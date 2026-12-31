@@ -1,4 +1,4 @@
-name: Chromium isolation experiment 03
+name: Chromium isolation experiment 04
 
 on:
   workflow_dispatch:
@@ -79,7 +79,6 @@ jobs:
           profile=package/usr/share/apparmor/extra-profiles/bwrap-userns-restrict
           test -f "$profile" && test ! -L "$profile" || skip 'Restricted profile missing.'
           sha256sum "$profile"
-          grep -Ev '^[[:space:]]*(#|$)' "$profile" | sed 's/^/PROBE rule /'
           sudo apparmor_parser -a "$profile" || skip 'Official restricted profile could not be added.'
           guard
           rc=0
@@ -87,164 +86,61 @@ jobs:
           echo "Network namespace probe exit=$rc"
           test "$rc" = 0 || skip 'Network isolation unavailable under the restricted profile.'
 
-      - name: Inspect stock browser policy and restricted profile transitions
+      - name: Independent outer isolation check with native Chrome sandbox
         shell: bash
         run: |
           set -euo pipefail
-          sudo cat /sys/kernel/security/apparmor/profiles | grep -E '^(chrome |/opt/google/chrome/chrome |bwrap |unpriv_bwrap )' | sed 's/^/PROBE loaded /' || true
-          for p in /etc/apparmor.d/chrome /etc/apparmor.d/opt.google.chrome.chrome; do
-            if test -f "$p"; then
-              dpkg-query -S "$p" | sed 's/^/PROBE /' || true
-              grep -E 'profile |userns|/opt/google/chrome' "$p" | sed 's/^/PROBE chrome /' || true
-            fi
-          done
           test "$(sysctl -n kernel.apparmor_restrict_unprivileged_userns)" = 1
-      - name: Inspect shm then proc then no_new_privs then seccomp in original mount layout
-        shell: bash
-        run: |
-          set -euo pipefail
-          python -B - <<'PY'
-          import tempfile,subprocess,shlex,pathlib
-          from backend.advanced_browser import isolated_launcher
+          sudo aa-status --enabled
+          root=$(mktemp -d /tmp/lab-root.XXXXXXXX)
+          trap 'sudo rm -rf -- "$root"' EXIT
+          chmod 755 "$root"
+          mkdir -p "$root"/{dev,proc,sys,run,tmp,usr,opt/google/chrome,etc/fonts,etc/ssl/certs}
+          for n in bin sbin lib lib64; do ln -s usr/"$n" "$root/$n"; done
+          cat > "$root/check.py" <<'PY'
+          import os,re,socket,subprocess,sys,pathlib
+          read=lambda p:pathlib.Path(p).read_text()
+          assert os.geteuid()!=0
+          st=read('/proc/self/status')
+          assert re.search(r'NoNewPrivs:\s+1',st) and re.search(r'CapEff:\s+0+\n',st)
+          for name,old in zip(['net','mnt','ipc','uts'],sys.argv[1:]):
+              assert os.readlink('/proc/self/ns/'+name)!=old
+          assert {name for _,name in socket.if_nameindex()} <= {'lo'}
+          assert not os.path.exists('/home/runner') and not os.path.exists('/run/docker.sock')
+          for path in ['/usr','/opt/google/chrome','/']:
+              assert os.statvfs(path).f_flag & os.ST_RDONLY
+          print('PROBE private net, mounts, IPC and UTS verified; no capabilities; NoNewPrivs=1',flush=True)
           chrome='/opt/google/chrome/chrome'
-          with tempfile.TemporaryDirectory() as td:
-              path=pathlib.Path(isolated_launcher(td,chrome))
-              args=shlex.split(path.read_text().splitlines()[1])[1:-1]
-              assert args[-1]==chrome and args[-2]=='--'
-              for cmd in [
-                  'stat -c "shm %F %a uid=%u" /dev/shm && df -h /dev/shm | tail -1; test -w /dev/shm && echo shm_writable',
-                  'stat -fc "proc %T" /proc; readlink /proc/self/ns/net; cat /proc/self/attr/current; echo',
-                  'grep ^NoNewPrivs /proc/self/status',
-                  'grep ^Seccomp /proc/self/status',
-                  'stat -c "helper %a uid=%u gid=%g" /opt/google/chrome/chrome-sandbox; findmnt -n -o VFS-OPTIONS --target /opt/google/chrome/chrome-sandbox'
-              ]:
-                  p=subprocess.run(args[:-1]+['/bin/sh','-c',cmd],capture_output=True,text=True,timeout=5)
-                  for line in (p.stdout+p.stderr).splitlines(): print("PROBE",line,flush=True)
-                  print('PROBE exit',p.returncode,flush=True)
+          args=[chrome,'--headless','--no-first-run','--user-data-dir=/tmp/probe','--disable-background-networking','--disable-quic','--host-resolver-rules=MAP * ~NOTFOUND','--disable-extensions','--dump-dom','data:text/html,<main>isolated-local-check</main>']
+          proc=subprocess.Popen(args,stdout=subprocess.PIPE,stderr=subprocess.PIPE,text=True)
+          try:
+              out,err=proc.communicate(timeout=30)
+          except subprocess.TimeoutExpired:
+              proc.kill()
+              proc.wait()
+              print('PROBE timeout')
+              sys.exit(2)
+          print('PROBE independent Chrome returncode',proc.returncode)
+          for line in err.splitlines():
+              if 'FATAL:' in line and re.fullmatch(r'[a-zA-Z0-9:/ ._\[\],()=-]+',line): print('PROBE fatal',line[:480])
+          if proc.returncode or '<main>isolated-local-check</main>' not in out: sys.exit(2)
+          print('PROBE local DOM verified with native sandbox enabled')
           PY
-
-      - name: Run only the isolated dynamic Chromium lab
-        shell: bash
-        run: |
-          set -euo pipefail
-          log="$(mktemp "$RUNNER_TEMP/chromium-live.XXXXXX")"
-          trap 'rm -f "$log"; echo "Step Summary follows"; cat "$GITHUB_STEP_SUMMARY"' EXIT
-          start=$(date +%s)
-          chrome=""
-          # GitHub-hosted Ubuntu runners include Chromium and Google Chrome.
-          # Prefer actual non-Snap Chromium binaries, then Google's compatible
-          # Chromium-engine binary, not a shell wrapper or snap launcher.
-          choose_browser() {
-            local candidate="$1" resolved magic
-            test -n "$candidate" || return 1
-            resolved="$(readlink -f -- "$candidate")" || return 1
-            case "$resolved" in
-              /usr/bin/snap|/usr/bin/snapctl|/usr/lib/snapd/*|/snap/*|/var/lib/snapd/*) return 1 ;;
-              /usr/*|/opt/*) ;;
-              *) return 1 ;;
-            esac
-            test -f "$resolved" && test -x "$resolved" || return 1
-            magic="$(od -An -tx1 -N4 "$resolved" | tr -d '[:space:]')"
-            test "$magic" = 7f454c46 || return 1
-            chrome="$resolved"
-          }
-          for candidate in \
-            /opt/google/chrome/chrome \
-            /usr/local/share/chromium/chrome-linux/chrome \
-            /usr/lib/chromium/chromium \
-            "$(command -v chromium || true)" \
-            "$(command -v chromium-browser || true)" \
-            "$(command -v google-chrome-stable || true)" \
-            "$(command -v google-chrome || true)"; do
-            if choose_browser "$candidate"; then break; fi
-          done
-          # Playwright uses the installed native executable. If absent,
-          # deliberately pass a nonexistent path; lab reports SKIPPED.
-          # Never disable namespaces, AppArmor or the browser sandbox.
-          export COLAB_BROWSER_USE_CHROME="${chrome:-/nonexistent/colab-super-chromium}"
-          printf 'COLAB_BROWSER_USE_CHROME=%s\n' "$COLAB_BROWSER_USE_CHROME"
-          if test -z "$chrome"; then
-            echo 'Chromium/Google Chrome native binary unavailable.'
-          fi
-          if bwrap_path="$(command -v bwrap)"; then
-            printf 'bwrap path: %s\n' "$(readlink -f -- "$bwrap_path")"
-            bwrap --version
-          else
-            echo 'bwrap path: unavailable'
-            echo 'bwrap version: unavailable'
-          fi
-          status_dir=$(mktemp -d "$RUNNER_TEMP/status.XXXXXXXX")
-          export BWRAP_STATUS_DIR="$status_dir"
-          cat > "$status_dir/bwrap" <<'SH'
-          #!/bin/bash
-          set -eu
-          for arg in "$@"; do
-            if [[ "$arg" == "$COLAB_BROWSER_USE_CHROME" ]]; then
-              exec 9>>"$BWRAP_STATUS_DIR/status.ndjson"
-              exec /usr/bin/bwrap --json-status-fd 9 "$@"
-            fi
-          done
-          exec /usr/bin/bwrap "$@"
-          SH
-          chmod 700 "$status_dir/bwrap"
-          if /usr/bin/bwrap --help 2>&1 | grep -q -- '--json-status-fd'; then
-            export PATH="$status_dir:$PATH"
-          fi
-          export DEBUG=pw:browser
-          set +e
-          python tests/live_lab/dynamic_browser_lab.py > "$log" 2>&1
-          rc=${PIPESTATUS[0]}
-          set -e
-          python - "$log" "$status_dir/status.ndjson" <<'PY'
-          import json,re,sys,pathlib
-          status=pathlib.Path(sys.argv[2])
-          if status.exists():
-              for line in status.read_text().splitlines():
-                  data=json.loads(line)
-                  if type(data.get('exit-code')) is int: print('Chrome child exit-code=',data['exit-code'])
-          else: print('Chrome child exit-code unavailable')
-          seen=set()
-          for row in pathlib.Path(sys.argv[1]).read_text(errors="replace").splitlines():
-              if '[err]' not in row: continue
-              line=row.split('[err]',1)[1].strip()
-              if not re.search(r'FATAL:|[Ss]andbox|namespace|Operation not permitted|Permission denied|^bwrap:|zygote_host',line): continue
-              if re.search(r'(?i)bearer|github_pat|gh[pousr]_|key=|token|secret|password|cookie|authorization|/home/|/tmp/|--remote-debug',line): continue
-              if not line.isprintable() or line in seen: continue
-              seen.add(line)
-              print('Chrome stderr:',line[:1200])
-          PY
-          rm -rf -- "$status_dir"
-          grep -E '^(PASSED |SKIPPED |Network namespace probe exit=|[a-zA-Z]+Error:)' "$log" | cut -c1-200 || true
-          grep -Eio 'No usable sandbox|Failed to move to new namespace|Failed to unshare|Operation not permitted|SUID sandbox helper binary|Failed to create a user namespace|sandboxing failed|error while loading shared libraries|Permission denied|TargetClosedError' "$log" | sort -u || true
-          sudo journalctl -k --since "@$start" --no-pager -o cat | grep -E 'apparmor="DENIED".*comm="(chrome|chromium|bwrap|chrome-sandbox)"' | grep -Eo '(operation|comm|capname|class|profile)="[a-zA-Z0-9_./-]+"' | sort -u | sed 's/^/Browser denial /' || true
-          printf 'Lab exit code: %s\n' "$rc"
-          value=$(sysctl -n kernel.apparmor_restrict_unprivileged_userns)
-          echo "kernel.apparmor_restrict_unprivileged_userns=$value"
-          if ! sudo aa-status --enabled || test "$value" != 1; then
-            echo 'SKIPPED: AppArmor invariant missing.' >> "$GITHUB_STEP_SUMMARY"
-            exit 2
-          fi
-          if (( rc != 0 )); then
-            if grep -Eqi 'No usable sandbox|Failed to move to new namespace|Failed to unshare|bwrap: .*Operation not permitted|SUID sandbox helper binary|Failed to create a user namespace|sandboxing failed|error while loading shared libraries' "$log"; then
-              echo 'SKIPPED: Chromium sandbox or executable unavailable. Not passed.' >> "$GITHUB_STEP_SUMMARY"
-              exit 2
-            fi
-            echo 'FAILED: Chromium lab returned nonzero.' >> "$GITHUB_STEP_SUMMARY"
-            exit "$rc"
-          fi
-          if grep -q '^SKIPPED full Chromium:' "$log"; then
-            echo 'SKIPPED: Chromium isolation or executable unavailable. Not passed.' >> "$GITHUB_STEP_SUMMARY"
-            exit 2
-          fi
-          for proof in \
-            'PASSED actual isolated Chromium SPA/lazy/modal/iframe/inert injection/step budgets' \
-            'PASSED actual separate Chromium context and no forwarded cookies' \
-            'PASSED actual canvas fallback JPEG in memory' \
-            'PASSED fixture server and temporary files cleaned'; do
-            if ! grep -Fxq "$proof" "$log"; then
-              echo 'FAILED: required live evidence missing.' >> "$GITHUB_STEP_SUMMARY"
-              exit 1
-            fi
-          done
-          echo 'PASSED: isolated Chromium lab; actual Vision provider SKIPPED by design.' >> "$GITHUB_STEP_SUMMARY"
-
+          sudo chown -R root:root "$root"
+          rc=0
+          sudo systemd-run --quiet --wait --collect --pipe --service-type=exec \
+            -p RootDirectory="$root" -p DynamicUser=yes -p MountAPIVFS=yes \
+            -p 'BindReadOnlyPaths=/usr /opt/google/chrome /etc/fonts /etc/ssl/certs /etc/ld.so.cache' \
+            -p 'TemporaryFileSystem=/tmp:rw,nosuid,nodev,mode=1777,size=384M' \
+            -p PrivateNetwork=yes -p PrivateIPC=yes -p PrivateDevices=yes -p ProtectHostname=yes \
+            -p ProtectProc=invisible -p ProtectSystem=strict -p ProtectHome=yes \
+            -p NoNewPrivileges=yes -p 'CapabilityBoundingSet=' -p ProtectKernelTunables=yes \
+            -p ProtectKernelModules=yes -p ProtectControlGroups=yes -p ProtectKernelLogs=yes \
+            -p TasksMax=256 -p MemoryMax=2G -p CPUQuota=200% -p LimitCORE=0 -p RuntimeMaxSec=50 \
+            -E HOME=/tmp -E LANG=C.UTF-8 /usr/bin/python3 -I -B /check.py \
+            "$(readlink /proc/self/ns/net)" "$(readlink /proc/self/ns/mnt)" "$(readlink /proc/self/ns/ipc)" "$(readlink /proc/self/ns/uts)" || rc=$?
+          echo "PROBE outer service exit=$rc"
+          sudo aa-status --enabled
+          test "$(sysctl -n kernel.apparmor_restrict_unprivileged_userns)" = 1
+          if test "$rc" != 0; then echo 'SKIPPED: independent isolation preflight unavailable.' >> "$GITHUB_STEP_SUMMARY"; exit 2; fi
+          echo 'Independent local DOM probe only. Full application evidence not established.' >> "$GITHUB_STEP_SUMMARY"
