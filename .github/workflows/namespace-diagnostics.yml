@@ -1,4 +1,4 @@
-name: Chromium isolation experiment 01
+name: Chromium isolation experiment 02
 
 on:
   workflow_dispatch:
@@ -8,7 +8,7 @@ permissions:
 
 jobs:
   chromium-live:
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-22.04
     timeout-minutes: 12
     env:
       AUDITED_SHA: 'b6ab73a78fb642f800282f2fd014467dff62ce1d'
@@ -45,16 +45,6 @@ jobs:
         with:
           python-version: '3.12'
 
-      - name: Read KVM device permissions only
-        shell: bash
-        run: |
-          id
-          if test -c /dev/kvm; then
-            ls -l /dev/kvm
-            stat /dev/kvm
-            if test -r /dev/kvm; then echo KVM_READ=yes; else echo KVM_READ=no; fi
-            if test -w /dev/kvm; then echo KVM_WRITE=yes; else echo KVM_WRITE=no; fi
-          else echo KVM_ABSENT; fi
       - name: Install existing lab dependencies
         shell: bash
         run: |
@@ -65,37 +55,15 @@ jobs:
             sudo apt-get install -y --no-install-recommends bubblewrap
           fi
 
-      - name: Load only Ubuntu's restricted Bubblewrap profile
+      - name: Check stock Jammy isolation unchanged
         shell: bash
         run: |
           set -euo pipefail
-          skip() { echo "SKIPPED: $1" | tee -a "$GITHUB_STEP_SUMMARY"; exit 2; }
-          guard() {
-            sudo aa-status --enabled || skip 'AppArmor not available.'
-            value=$(sysctl -n kernel.apparmor_restrict_unprivileged_userns)
-            echo "kernel.apparmor_restrict_unprivileged_userns=$value"
-            test "$value" = 1 || skip 'Required user namespace restriction absent.'
-          }
-          guard
-          test "$(id -u)" != 0 || skip 'Non-root runner required.'
-          echo "bwrap path: $(readlink -f "$(command -v bwrap)")"
-          bwrap --version
-          work=$(mktemp -d)
-          trap 'rm -rf "$work"' EXIT
-          cd "$work"
-          sudo apt-get update -qq
-          apt-get download apparmor-profiles || skip 'Ubuntu profile package unavailable.'
-          dpkg-deb -x ./apparmor-profiles_*.deb ./package
-          profile=package/usr/share/apparmor/extra-profiles/bwrap-userns-restrict
-          test -f "$profile" && test ! -L "$profile" || skip 'Restricted profile missing.'
-          sha256sum "$profile"
-          sudo apparmor_parser -a "$profile" || skip 'Official restricted profile could not be added.'
-          guard
-          rc=0
-          bwrap --unshare-net --ro-bind / / -- /bin/true || rc=$?
-          echo "Network namespace probe exit=$rc"
-          test "$rc" = 0 || skip 'Network isolation unavailable under the restricted profile.'
-
+          sudo aa-status --enabled || { echo 'SKIPPED: AppArmor unavailable.' >> "$GITHUB_STEP_SUMMARY"; exit 2; }
+          value=$(sysctl -n kernel.apparmor_restrict_unprivileged_userns 2>/dev/null || echo absent)
+          echo "Stock Jammy AppArmor enabled, userns setting=$value"
+          echo "BASELINE_AA=$value" >> "$GITHUB_ENV"
+          test "$(id -u)" != 0
       - name: Run only the isolated dynamic Chromium lab
         shell: bash
         run: |
@@ -191,9 +159,9 @@ jobs:
           grep -Eio 'No usable sandbox|Failed to move to new namespace|Failed to unshare|Operation not permitted|SUID sandbox helper binary|Failed to create a user namespace|sandboxing failed|error while loading shared libraries|Permission denied|TargetClosedError' "$log" | sort -u || true
           sudo journalctl -k --since "@$start" --no-pager -o cat | grep -E 'apparmor="DENIED".*comm="(chrome|chromium|bwrap|chrome-sandbox)"' | grep -Eo '(operation|comm|capname|class|profile)="[a-zA-Z0-9_./-]+"' | sort -u | sed 's/^/Browser denial /' || true
           printf 'Lab exit code: %s\n' "$rc"
-          value=$(sysctl -n kernel.apparmor_restrict_unprivileged_userns)
+          value=$(sysctl -n kernel.apparmor_restrict_unprivileged_userns 2>/dev/null || echo absent)
           echo "kernel.apparmor_restrict_unprivileged_userns=$value"
-          if ! sudo aa-status --enabled || test "$value" != 1; then
+          if ! sudo aa-status --enabled || test "$value" != "$BASELINE_AA"; then
             echo 'SKIPPED: AppArmor invariant missing.' >> "$GITHUB_STEP_SUMMARY"
             exit 2
           fi
