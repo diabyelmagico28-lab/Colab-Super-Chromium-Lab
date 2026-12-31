@@ -1,4 +1,4 @@
-name: V5 - split isolation with PID and Chromium verification
+name: Verify application V5 on Ubuntu
 
 on:
   workflow_dispatch:
@@ -11,7 +11,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 12
     env:
-      AUDITED_SHA: 'b6ab73a78fb642f800282f2fd014467dff62ce1d'
+      AUDITED_SHA: '46735a86f0d76ba3bb44b6d64efd55f69fd552de'
       RUN_LIVE_TESTS: '1'
       ALLOW_LIVE_VISION: '0'
       COLAB_ALLOW_GENERATION: '0'
@@ -25,7 +25,7 @@ jobs:
         run: |
           set -euo pipefail
           expected="$AUDITED_SHA"
-          candidate_ref=refs/heads/feat/phase7-advanced-agent
+          candidate_ref=refs/heads/feat/phase7-browser-isolation-v5
           remote="$(git ls-remote --exit-code --heads https://github.com/diabyelmagico28-lab/Colab-super.git "$candidate_ref")"
           test "$remote" = "$(printf '%s\t%s' "$expected" "$candidate_ref")"
           printf 'Candidate branch verified: %s %s\n' "$candidate_ref" "$expected"
@@ -34,7 +34,7 @@ jobs:
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
           repository: diabyelmagico28-lab/Colab-super
-          ref: b6ab73a78fb642f800282f2fd014467dff62ce1d
+          ref: 46735a86f0d76ba3bb44b6d64efd55f69fd552de
           persist-credentials: false
           fetch-depth: 1
       - name: Verify exact audited revision
@@ -86,212 +86,56 @@ jobs:
           echo "Network namespace probe exit=$rc"
           test "$rc" = 0 || skip 'Network isolation unavailable under the restricted profile.'
 
-      - name: Verify V5 and run the four audited assertions
+      - name: Exercise the unmodified application launcher
         shell: bash
         run: |
           set -euo pipefail
-          umask 077
-          base=$(mktemp -d)
-          root=$(mktemp -d /tmp/v5-root.XXXXXXXX)
-          export V5="$base" V5_ROOT="$root"
           export COLAB_BROWSER_USE_CHROME=/opt/google/chrome/chrome
-          trap 'rm -rf "$base"; sudo rm -rf -- "$root"; cat "$GITHUB_STEP_SUMMARY"' EXIT
-          skip(){ echo "SKIPPED: $1" >> "$GITHUB_STEP_SUMMARY"; exit 2; }
-          guard(){
-            sudo aa-status --enabled || skip AppArmor
-            value=$(sysctl -n kernel.apparmor_restrict_unprivileged_userns)
-            echo "kernel.apparmor_restrict_unprivileged_userns=$value"
-            test "$value" = 1 || skip userns
-          }
-          guard
-          test -x "$COLAB_BROWSER_USE_CHROME" || skip Chrome
           echo "COLAB_BROWSER_USE_CHROME=$COLAB_BROWSER_USE_CHROME"
-          echo "bwrap network probe only: $(command -v bwrap)"
-          bwrap --version
-          chmod 755 "$root"
-          mkdir -p "$root"/{dev,proc,sys,run,tmp,usr,opt/google/chrome,etc/fonts,etc/ssl/certs}
-          for n in bin sbin lib lib64; do ln -s usr/"$n" "$root/$n"; done
-          cat > "$root/mark" <<'SH'
-          #!/bin/sh
-          echo "V5 stage $1" >&2
-          shift
-          exec "$@"
-          SH
-          chmod 755 "$root/mark"
-          cat > "$root/bootstrap.py" <<'PY'
-          import os,sys
-          assert os.getpid()==1 and os.getuid()==0
-          os.setgroups([])
-          ready,send=os.pipe()
-          go,release=os.pipe()
-          pid=os.fork()
-          if not pid:
-              os.close(ready)
-              os.close(release)
-              os.unshare(os.CLONE_NEWUSER)
-              os.write(send,b'R')
-              os.close(send)
-              assert os.read(go,1)==b'G'
-              os.close(go)
-              import ctypes
-              libc=ctypes.CDLL(None,use_errno=True)
-              for cap in range(int(open('/proc/sys/kernel/cap_last_cap').read())+1):
-                  if libc.prctl(24,cap,0,0,0)!=0: raise OSError(ctypes.get_errno(),'bounding drop')
-              os.setresgid(64500,64500,64500)
-              os.setresuid(64500,64500,64500)
-              os.execv('/usr/bin/python3',['python3','-I','-B','/check.py',*sys.argv[1:]])
-          os.close(go)
-          os.close(send)
-          assert os.read(ready,1)==b'R'
-          os.close(ready)
-          for name in ('uid_map','gid_map'):
-              with open('/proc/%d/%s'%(pid,name),'w') as f:
-                  f.write('64500 64500 1\n')
-          print('V5 private UID/GID mapping ready',file=sys.stderr,flush=True)
-          os.set_inheritable(release,True)
-          os.execv('/usr/bin/setpriv',['setpriv','--reuid=64500','--regid=64500','--clear-groups','--bounding-set=-all','--no-new-privs','/usr/bin/python3','-I','-B','/init.py',str(release),str(pid)])
-          PY
-          cat > "$root/init.py" <<'PY'
-          import os,sys
-          assert os.getuid()==64500 and os.getpid()==1
-          fd,pid=map(int,sys.argv[1:])
-          os.write(fd,b'G')
-          os.close(fd)
-          os.close(0)
-          os.close(1)
-          while True:
-              child,st=os.wait()
-              if child==pid:
-                  sys.exit(os.waitstatus_to_exitcode(st) if os.WIFEXITED(st) else 2)
-          PY
-          chmod 644 "$root/init.py" "$root/bootstrap.py"
-          cat > "$root/check.py" <<'PY'
-          import os,re,socket,sys,pathlib,subprocess
-          P=pathlib.Path
-          def require(cond,label):
-              if not cond:
-                  print('V5 gate failed:',label,file=sys.stderr,flush=True)
-                  sys.exit(2)
-          st=P('/proc/self/status').read_text()
-          require(os.getuid()==os.geteuid()==64500 and os.getegid()==64500 and not os.getgroups(),'uid')
-          for key in ('CapEff','CapPrm','CapAmb','CapInh','CapBnd'):
-              require(re.search(key+r':\s+0+\n',st),key)
-          require('NoNewPrivs:\t1' in st,'nnp')
-          require(os.getpid()==2 and os.getppid()==1 and os.readlink('/proc/self')=='2','pid1')
-          require(not [p for p in P('/proc').iterdir() if p.name.isdigit() and p.name not in ('1','2')],'private proc')
-          for ns,host in zip(['net','mnt','ipc','uts','pid','user'],sys.argv[1:7],strict=True):
-              require(os.readlink('/proc/self/ns/'+ns)!=host,ns)
-          require({name for _,name in socket.if_nameindex()} <= {'lo'},'interfaces')
-          for p in ['/home','/root','/home/runner','/run/docker.sock','/dev/kvm']:
-              if P(p).exists():
-                  print('V5 masked path',p,oct(os.stat(p).st_mode & 0o777),file=sys.stderr)
-                  require(p in ['/home','/root'] and not any(os.access(p,flag) for flag in (os.R_OK,os.W_OK,os.X_OK)),p)
-              else: require(not os.access(p,os.R_OK),'path denied')
-          for path in ['/usr','/opt/google/chrome','/']:
-              require(os.statvfs(path).f_flag & os.ST_RDONLY,'readonly')
-          require(os.access('/tmp',os.W_OK) and os.access('/dev/shm',os.W_OK),'tmpfs')
-          print('V5 verified PID 1; isolated proc, pid/user/net/mnt/ipc/uts; nonroot, caps zero, NNP=1; readonly root, private tmp and shm',file=sys.stderr,flush=True)
-          args=sys.argv[7:]
-          require('--remote-debugging-pipe' in args and not any(x.startswith(('--no-sandbox','--disable-setuid-sandbox','--disable-seccomp-filter-sandbox','--disable-namespace-sandbox','--disable-gpu-sandbox','--single-process','--no-zygote')) for x in args),'sandbox arguments')
-          args=[x for x in args if not x.startswith('--user-data-dir=')]
-          os.dup2(0,3)
-          os.dup2(1,4)
-          os.set_blocking(3,True)
-          os.set_blocking(4,True)
-          p=subprocess.Popen(['/opt/google/chrome/chrome','--user-data-dir=/tmp/v5']+args,pass_fds=(3,4),stdin=subprocess.DEVNULL,stdout=subprocess.DEVNULL,env={'PATH':'/usr/bin:/bin','HOME':'/tmp','TMPDIR':'/tmp','LANG':'C.UTF-8'})
-          for fd in (0,1,3,4): os.close(fd)
-          rc=p.wait()
-          print('V5 Chrome exit',rc,file=sys.stderr,flush=True)
-          sys.exit(rc if rc>=0 else 128-rc)
-          PY
-          chmod 644 "$root/check.py"
-          find "$root" -type d -exec chmod 755 {} +
-          sudo chown -R root:root "$root"
-          cat > "$base/launch" <<'SH'
-          #!/bin/bash
-          set -euo pipefail
-          unit="v5-$PPID-$$"
-          echo "$unit" >> "$V5/units"
-          echo "V5 launch" >> "$V5/trace"
-          exec sudo -n systemd-run --unit="$unit" --quiet --wait --collect --pipe --service-type=exec \
-           -p RootDirectory="$V5_ROOT" -p MountAPIVFS=yes \
-           -p 'BindReadOnlyPaths=/usr /opt/google/chrome /etc/fonts /etc/ssl/certs /etc/ld.so.cache /etc/passwd /etc/group' \
-           -p 'TemporaryFileSystem=/tmp:rw,nosuid,nodev,mode=1777,size=384M' \
-           -p PrivateNetwork=yes -p PrivateIPC=yes -p PrivateDevices=yes -p ProtectHostname=yes \
-           -p ProtectSystem=strict -p ProtectHome=yes -p NoNewPrivileges=yes \
-           -p 'CapabilityBoundingSet=CAP_SYS_ADMIN CAP_SETUID CAP_SETGID CAP_SETPCAP CAP_SYS_CHROOT' \
-           -p ProtectKernelTunables=yes -p ProtectKernelModules=yes -p ProtectControlGroups=yes -p ProtectKernelLogs=yes \
-           -p TasksMax=256 -p MemoryMax=2G -p CPUQuota=200% -p LimitCORE=0 -p RuntimeMaxSec=45 -p KillMode=control-group \
-           /bin/sh /mark service /usr/bin/unshare --pid --fork --kill-child --mount-proc \
-           /bin/sh /mark pid /usr/bin/python3 -I -B /bootstrap.py \
-           "$(readlink /proc/self/ns/net)" "$(readlink /proc/self/ns/mnt)" "$(readlink /proc/self/ns/ipc)" \
-           "$(readlink /proc/self/ns/uts)" "$(readlink /proc/self/ns/pid)" "$(readlink /proc/self/ns/user)" "$@" \
-           <&3 >&4 2>>"$V5/trace"
-          SH
-          chmod 700 "$base/launch"
-          cat > "$base/run.py" <<'PY'
-          import sys,os,runpy,re
-          from pathlib import Path
+          log="$RUNNER_TEMP/live.log"
+          sudo bash deploy/browser-v5/install.sh
+          runuser(){ sudo -u runner -g colab-browser /usr/bin/env -i HOME="$HOME" PATH="$PATH" COLAB_BROWSER_USE_CHROME="$COLAB_BROWSER_USE_CHROME" RUN_LIVE_TESTS=1 ALLOW_LIVE_VISION=0 COLAB_ALLOW_GENERATION=0 PYTHONDONTWRITEBYTECODE=1 "$@"; }
+          cat > "$RUNNER_TEMP/probe.py" <<'PY'
+          from backend.advanced_browser import isolated_launcher
           from playwright.sync_api import sync_playwright
-          exe=os.environ['V5']+'/launch'
-          if sys.argv[1]=='check':
-              with sync_playwright() as pw:
-                  browser=pw.chromium.launch(executable_path=exe,headless=True,chromium_sandbox=True,timeout=10000,args=['--disable-background-networking','--disable-quic','--host-resolver-rules=MAP * ~NOTFOUND','--disable-extensions'])
-                  page=browser.new_page()
-                  page.goto('chrome://sandbox',timeout=8000)
-                  text=page.locator('body').inner_text()
-                  for line in text.splitlines():
-                      if re.match('^(PID namespaces|Network namespaces|Seccomp-BPF|Namespace sandbox|You are)',line):
-                          print('V5 status',line[:130],flush=True)
-                  for key in ['PID namespaces','Network namespaces','Seccomp-BPF sandbox']:
-                      assert re.search(key+r'\s+Yes',text,re.I),key
-                  browser.close()
-          else:
-              sys.path.insert(0,os.getcwd())
-              from backend import advanced_browser as ab
-              def lab_launcher(home,chrome):
-                  assert chrome==os.environ['COLAB_BROWSER_USE_CHROME']
-                  return exe
-              ab.isolated_launcher=lab_launcher
-              runpy.run_path('tests/live_lab/dynamic_browser_lab.py',run_name='__main__')
+          import re,os,tempfile
+          with tempfile.TemporaryDirectory() as td,sync_playwright() as pw:
+              exe=isolated_launcher(td,os.environ["COLAB_BROWSER_USE_CHROME"])
+              assert "browser_pipe.py" in open(exe).read()
+              browser=pw.chromium.launch(executable_path=exe,chromium_sandbox=True,headless=True,timeout=10000)
+              page=browser.new_page()
+              page.goto("chrome://sandbox",timeout=8000)
+              text=page.locator("body").inner_text()
+              for key in ["PID namespaces","Network namespaces","Seccomp-BPF sandbox"]:
+                  assert re.search(key+r"\s+Yes",text,re.I),key
+                  print(key,"Yes")
+              browser.close()
           PY
-          touch "$base/trace" "$base/units"
-          audit(){
-            guard
-            grep -ivE 'token|cookie|authorization|secret|launching>|password|gh[pousr]_|https?://|--[a-zA-Z]' "$base/trace" | head -20 | cut -c1-160 | sed 's/^/V5 diagnostic /' || true
-            echo "V5 services $(wc -l < "$base/units")"
-            grep -E '(^playwright\..*Error:|^.*\[err\]|^.*process did exit|^.*status=[0-9]+|^.*(failed|Failed|denied|not found|not permitted|No such file|timed out|Unknown option|invalid|Invalid|error:|Error:))' "$log" "$base/trace" | grep -ivE 'token|cookie|authorization|secret|launching>|password|gh[pousr]_' | sed -E 's~^.*(log|trace):~V5 info ~;s~/tmp/[^ :]+~TEMP~g' | cut -c1-250 | head -15 || true
-            grep -E '^(V5 |unshare:|setpriv:|newuidmap:|newgidmap:|Failed to |mount:|systemd-run:|sudo:|Traceback|[A-Za-z]+Error:|.*FATAL:)' "$base/trace" | cut -c1-280 || true
-            grep -E '^(PASSED |SKIPPED |V5 status|Network namespace probe exit=|AssertionError|[A-Za-z]+Error:)' "$log" | cut -c1-180 || true
-            while read -r unit; do
-              [[ "$unit" =~ ^v5-[0-9]+-[0-9]+$ ]] || exit 1
-              sudo journalctl -u "$unit.service" --no-pager -o cat | grep -E 'Failed|exited|failed|[Pp]ermission denied' | grep -v 'command line' | sed 's/^/V5 unit /' | cut -c1-150 || true
-              if systemctl is-active --quiet "$unit.service"; then echo 'FAILED: service still running' >> "$GITHUB_STEP_SUMMARY"; exit 1; fi
-            done < "$base/units"
+          diagnostics(){
+            sudo journalctl --no-pager -o cat -u 'colab-browser*' | grep -E 'V5 |Failed|failed|Error:|denied|unshare:|setpriv:|exited|not permitted' | cut -c1-200 || true
           }
-          log="$base/log"
-          rc=0
-          python -B "$base/run.py" check > "$log" 2>&1 || rc=$?
-          echo "V5 preflight exit=$rc"
-          audit
-          test "$rc" = 0 && grep -q '^V5 Chrome exit 0$' "$base/trace" || skip 'Full isolation preflight unavailable.'
-          : > "$base/trace"
-          : > "$base/units"
-          python -B "$base/run.py" lab > "$log" 2>&1 || rc=$?
-          echo "Lab exit code: $rc"
-          audit
-          if grep -q '^SKIPPED full Chromium:' "$log" || grep -q '^V5 gate failed:' "$base/trace"; then skip 'Isolation unavailable.'; fi
-          if test "$rc" != 0; then
-            if grep -Eq 'TargetClosedError|sandboxing failed|BrowserType.launch:' "$log"; then skip 'Browser unavailable.'; fi
-            echo 'FAILED: live assertions or application failure.' >> "$GITHUB_STEP_SUMMARY"
-            exit "$rc"
+          trap 'diagnostics; cat "$GITHUB_STEP_SUMMARY"' EXIT
+          if ! runuser python -B - < "$RUNNER_TEMP/probe.py" > "$log" 2>&1; then
+            grep -E 'Error:|Exception:|^Assertion' "$log" | cut -c1-160 || true
+            echo 'SKIPPED: application preflight unavailable.' >> "$GITHUB_STEP_SUMMARY"
+            exit 2
           fi
-          test "$(grep -c '^V5 verified PID' "$base/trace")" = 3 || skip 'Missing isolation evidence.'
-          test "$(grep -c '^V5 Chrome exit 0$' "$base/trace")" = 3 || skip 'Missing browser exit evidence.'
-          test "$(wc -l < "$base/units")" = 3
-          test "$(git rev-parse HEAD)" = "$AUDITED_SHA"
-          git diff --quiet
-          git diff --cached --quiet
+          cat "$log"
+          rc=0
+          runuser python -B tests/live_lab/dynamic_browser_lab.py > "$log" 2>&1 || rc=$?
+          echo "Lab exit code: $rc"
+          grep -E '^(PASSED |SKIPPED |Network namespace|.*Error:|.*IsolationUnavailable:)' "$log" | cut -c1-180 || true
+          sudo aa-status --enabled
+          test "$(sysctl -n kernel.apparmor_restrict_unprivileged_userns)" = 1
+          if grep -Eq 'SKIPPED full Chromium|IsolationUnavailable:' "$log"; then
+            echo 'SKIPPED: required browser unavailable.' >> "$GITHUB_STEP_SUMMARY"
+            exit 2
+          fi
+          test "$rc" = 0
+          sleep 1
+          test "$(sudo journalctl --no-pager -o cat -u 'colab-browser*' | grep -c '^V5 verified PID')" = 4
+          test -z "$(systemctl list-units --state=active --no-legend 'colab-browser@*.service')"
+          git diff --exit-code
           for proof in \
             'PASSED actual isolated Chromium SPA/lazy/modal/iframe/inert injection/step budgets' \
             'PASSED actual separate Chromium context and no forwarded cookies' \
@@ -304,3 +148,35 @@ jobs:
           done
           echo 'PASSED: isolated Chromium lab; actual Vision provider SKIPPED by design.' >> "$GITHUB_STEP_SUMMARY"
 
+
+  regression:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          repository: diabyelmagico28-lab/Colab-super
+          ref: 46735a86f0d76ba3bb44b6d64efd55f69fd552de
+          persist-credentials: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1
+        with:
+          python-version: '3.12'
+      - run: |
+          test "$(git rev-parse HEAD)" = 46735a86f0d76ba3bb44b6d64efd55f69fd552de
+          python -m pip install -r backend/requirements.txt nbformat
+          python -m tools.contract --check
+          python -m tools.check_ci
+          python -m tools.check_secrets
+          python -m tools.notebooks --check
+          python -m tools.test_notebooks
+          python -m unittest discover -v
+          python -m unittest -v backend.tests.test_independent_reaudit
+      - uses: subosito/flutter-action@v2
+        with:
+          flutter-version: '3.44.0'
+          channel: stable
+      - run: |
+          flutter pub get --enforce-lockfile
+          flutter analyze --no-pub
+          flutter test --no-pub test checks -r expanded
+          git diff --exit-code -- backend lib pubspec.lock
