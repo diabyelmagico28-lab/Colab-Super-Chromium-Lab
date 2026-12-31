@@ -1,4 +1,4 @@
-name: Chromium isolation experiment 02
+name: Chromium isolation experiment 03
 
 on:
   workflow_dispatch:
@@ -8,7 +8,7 @@ permissions:
 
 jobs:
   chromium-live:
-    runs-on: ubuntu-22.04
+    runs-on: ubuntu-24.04
     timeout-minutes: 12
     env:
       AUDITED_SHA: 'b6ab73a78fb642f800282f2fd014467dff62ce1d'
@@ -55,15 +55,74 @@ jobs:
             sudo apt-get install -y --no-install-recommends bubblewrap
           fi
 
-      - name: Check stock Jammy isolation unchanged
+      - name: Load only Ubuntu's restricted Bubblewrap profile
         shell: bash
         run: |
           set -euo pipefail
-          sudo aa-status --enabled || { echo 'SKIPPED: AppArmor unavailable.' >> "$GITHUB_STEP_SUMMARY"; exit 2; }
-          value=$(sysctl -n kernel.apparmor_restrict_unprivileged_userns 2>/dev/null || echo absent)
-          echo "Stock Jammy AppArmor enabled, userns setting=$value"
-          echo "BASELINE_AA=$value" >> "$GITHUB_ENV"
-          test "$(id -u)" != 0
+          skip() { echo "SKIPPED: $1" | tee -a "$GITHUB_STEP_SUMMARY"; exit 2; }
+          guard() {
+            sudo aa-status --enabled || skip 'AppArmor not available.'
+            value=$(sysctl -n kernel.apparmor_restrict_unprivileged_userns)
+            echo "kernel.apparmor_restrict_unprivileged_userns=$value"
+            test "$value" = 1 || skip 'Required user namespace restriction absent.'
+          }
+          guard
+          test "$(id -u)" != 0 || skip 'Non-root runner required.'
+          echo "bwrap path: $(readlink -f "$(command -v bwrap)")"
+          bwrap --version
+          work=$(mktemp -d)
+          trap 'rm -rf "$work"' EXIT
+          cd "$work"
+          sudo apt-get update -qq
+          apt-get download apparmor-profiles || skip 'Ubuntu profile package unavailable.'
+          dpkg-deb -x ./apparmor-profiles_*.deb ./package
+          profile=package/usr/share/apparmor/extra-profiles/bwrap-userns-restrict
+          test -f "$profile" && test ! -L "$profile" || skip 'Restricted profile missing.'
+          sha256sum "$profile"
+          grep -Ev '^[[:space:]]*(#|$)' "$profile" | sed 's/^/PROBE rule /'
+          sudo apparmor_parser -a "$profile" || skip 'Official restricted profile could not be added.'
+          guard
+          rc=0
+          bwrap --unshare-net --ro-bind / / -- /bin/true || rc=$?
+          echo "Network namespace probe exit=$rc"
+          test "$rc" = 0 || skip 'Network isolation unavailable under the restricted profile.'
+
+      - name: Inspect stock browser policy and restricted profile transitions
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo cat /sys/kernel/security/apparmor/profiles | grep -E '^(chrome |/opt/google/chrome/chrome |bwrap |unpriv_bwrap )' | sed 's/^/PROBE loaded /' || true
+          for p in /etc/apparmor.d/chrome /etc/apparmor.d/opt.google.chrome.chrome; do
+            if test -f "$p"; then
+              dpkg-query -S "$p" | sed 's/^/PROBE /' || true
+              grep -E 'profile |userns|/opt/google/chrome' "$p" | sed 's/^/PROBE chrome /' || true
+            fi
+          done
+          test "$(sysctl -n kernel.apparmor_restrict_unprivileged_userns)" = 1
+      - name: Inspect shm then proc then no_new_privs then seccomp in original mount layout
+        shell: bash
+        run: |
+          set -euo pipefail
+          python -B - <<'PY'
+          import tempfile,subprocess,shlex,pathlib
+          from backend.advanced_browser import isolated_launcher
+          chrome='/opt/google/chrome/chrome'
+          with tempfile.TemporaryDirectory() as td:
+              path=pathlib.Path(isolated_launcher(td,chrome))
+              args=shlex.split(path.read_text().splitlines()[1])[1:-1]
+              assert args[-1]==chrome and args[-2]=='--'
+              for cmd in [
+                  'stat -c "shm %F %a uid=%u" /dev/shm && df -h /dev/shm | tail -1; test -w /dev/shm && echo shm_writable',
+                  'stat -fc "proc %T" /proc; readlink /proc/self/ns/net; cat /proc/self/attr/current; echo',
+                  'grep ^NoNewPrivs /proc/self/status',
+                  'grep ^Seccomp /proc/self/status',
+                  'stat -c "helper %a uid=%u gid=%g" /opt/google/chrome/chrome-sandbox; findmnt -n -o VFS-OPTIONS --target /opt/google/chrome/chrome-sandbox'
+              ]:
+                  p=subprocess.run(args[:-1]+['/bin/sh','-c',cmd],capture_output=True,text=True,timeout=5)
+                  for line in (p.stdout+p.stderr).splitlines(): print("PROBE",line,flush=True)
+                  print('PROBE exit',p.returncode,flush=True)
+          PY
+
       - name: Run only the isolated dynamic Chromium lab
         shell: bash
         run: |
@@ -159,9 +218,9 @@ jobs:
           grep -Eio 'No usable sandbox|Failed to move to new namespace|Failed to unshare|Operation not permitted|SUID sandbox helper binary|Failed to create a user namespace|sandboxing failed|error while loading shared libraries|Permission denied|TargetClosedError' "$log" | sort -u || true
           sudo journalctl -k --since "@$start" --no-pager -o cat | grep -E 'apparmor="DENIED".*comm="(chrome|chromium|bwrap|chrome-sandbox)"' | grep -Eo '(operation|comm|capname|class|profile)="[a-zA-Z0-9_./-]+"' | sort -u | sed 's/^/Browser denial /' || true
           printf 'Lab exit code: %s\n' "$rc"
-          value=$(sysctl -n kernel.apparmor_restrict_unprivileged_userns 2>/dev/null || echo absent)
+          value=$(sysctl -n kernel.apparmor_restrict_unprivileged_userns)
           echo "kernel.apparmor_restrict_unprivileged_userns=$value"
-          if ! sudo aa-status --enabled || test "$value" != "$BASELINE_AA"; then
+          if ! sudo aa-status --enabled || test "$value" != 1; then
             echo 'SKIPPED: AppArmor invariant missing.' >> "$GITHUB_STEP_SUMMARY"
             exit 2
           fi
