@@ -2,7 +2,7 @@ name: Build Colab Super exact unsigned IPA on Intel
 on:
   push:
     branches:
-      - lab/build-ios-intel-9da2180
+      - fix/build-ipa-lipo-order
     paths:
       - .github/workflows/build-candidate-9da2180.yml
 permissions:
@@ -89,8 +89,8 @@ jobs:
       - name: Build unsigned iOS app
         run: |
           flutter build ios --release --no-codesign
-          xcrun lipo -verify_arch arm64 build/ios/iphoneos/Runner.app/Runner
-          xcrun lipo -info build/ios/iphoneos/Runner.app/Runner
+          xcrun lipo build/ios/iphoneos/Runner.app/Runner -archs
+          xcrun lipo build/ios/iphoneos/Runner.app/Runner -verify_arch arm64
 
       - name: Package unsigned IPA
         run: |
