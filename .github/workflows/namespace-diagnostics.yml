@@ -104,6 +104,7 @@ jobs:
             test "$value" = 1 || skip userns
           }
           guard
+          if ! command -v newuidmap >/dev/null; then sudo apt-get install -y --no-install-recommends uidmap; fi
           test -x "$COLAB_BROWSER_USE_CHROME" || skip Chrome
           echo "COLAB_BROWSER_USE_CHROME=$COLAB_BROWSER_USE_CHROME"
           echo "bwrap network probe only: $(command -v bwrap)"
@@ -111,6 +112,13 @@ jobs:
           chmod 755 "$root"
           mkdir -p "$root"/{dev,proc,sys,run,tmp,usr,opt/google/chrome,etc/fonts,etc/ssl/certs}
           for n in bin sbin lib lib64; do ln -s usr/"$n" "$root/$n"; done
+          cat > "$root/mark" <<'SH'
+          #!/bin/sh
+          echo "V5 stage $1" >&2
+          shift
+          exec "$@"
+          SH
+          chmod 755 "$root/mark"
           cat > "$root/check.py" <<'PY'
           import os,re,socket,sys,pathlib,subprocess
           P=pathlib.Path
@@ -164,10 +172,10 @@ jobs:
            -p 'CapabilityBoundingSet=CAP_SYS_ADMIN CAP_SETUID CAP_SETGID CAP_SETPCAP CAP_SYS_CHROOT' \
            -p ProtectKernelTunables=yes -p ProtectKernelModules=yes -p ProtectControlGroups=yes -p ProtectKernelLogs=yes \
            -p TasksMax=256 -p MemoryMax=2G -p CPUQuota=200% -p LimitCORE=0 -p RuntimeMaxSec=45 -p KillMode=control-group \
-           /usr/bin/unshare --pid --fork --kill-child --mount-proc \
-           /usr/bin/unshare --user --map-users=0:0:65536 --map-groups=0:0:65536 \
-           /usr/bin/setpriv --reuid=64500 --regid=64500 --clear-groups --bounding-set=-all --no-new-privs \
-           /usr/bin/python3 -I -B /check.py \
+           /bin/sh /mark service /usr/bin/unshare --pid --fork --kill-child --mount-proc \
+           /bin/sh /mark pid /usr/bin/unshare --user --map-users=0:0:65536 --map-groups=0:0:65536 \
+           /bin/sh /mark user /usr/bin/setpriv --reuid=64500 --regid=64500 --clear-groups --bounding-set=-all --no-new-privs \
+           /bin/sh /mark unprivileged /usr/bin/python3 -I -B /check.py \
            "$(readlink /proc/self/ns/net)" "$(readlink /proc/self/ns/mnt)" "$(readlink /proc/self/ns/ipc)" \
            "$(readlink /proc/self/ns/uts)" "$(readlink /proc/self/ns/pid)" "$(readlink /proc/self/ns/user)" "$@" \
            <&3 >&4 2>>"$V5/trace"
@@ -202,6 +210,7 @@ jobs:
           touch "$base/trace" "$base/units"
           audit(){
             guard
+            grep -ivE 'token|cookie|authorization|secret|launching>|password|gh[pousr]_|https?://|--[a-zA-Z]' "$base/trace" | head -20 | cut -c1-160 | sed 's/^/V5 diagnostic /' || true
             echo "V5 services $(wc -l < "$base/units")"
             grep -E '(^playwright\..*Error:|^.*\[err\]|^.*process did exit|^.*status=[0-9]+|^.*(failed|Failed|denied|not found|not permitted|No such file|timed out|Unknown option|invalid|Invalid|error:|Error:))' "$log" "$base/trace" | grep -ivE 'token|cookie|authorization|secret|launching>|password|gh[pousr]_' | sed -E 's~^.*(log|trace):~V5 info ~;s~/tmp/[^ :]+~TEMP~g' | cut -c1-250 | head -15 || true
             grep -E '^(V5 |unshare:|setpriv:|newuidmap:|newgidmap:|Failed to |mount:|systemd-run:|sudo:|Traceback|[A-Za-z]+Error:|.*FATAL:)' "$base/trace" | cut -c1-280 || true
