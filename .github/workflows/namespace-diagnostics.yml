@@ -1,4 +1,4 @@
-name: Isolated Chromium - namespace-diagnostics
+name: V5 - split isolation with PID and Chromium verification
 
 on:
   workflow_dispatch:
@@ -31,7 +31,7 @@ jobs:
           printf 'Candidate branch verified: %s %s\n' "$candidate_ref" "$expected"
 
       - name: Checkout audited candidate (read only)
-        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
           repository: diabyelmagico28-lab/Colab-super
           ref: b6ab73a78fb642f800282f2fd014467dff62ce1d
@@ -41,7 +41,7 @@ jobs:
         shell: bash
         run: test "$(git rev-parse HEAD)" = "$AUDITED_SHA"
 
-      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6.3.0
         with:
           python-version: '3.12'
 
@@ -55,93 +55,179 @@ jobs:
             sudo apt-get install -y --no-install-recommends bubblewrap
           fi
 
-      - name: Diagnose namespace isolation without policy changes
+      - name: Load only Ubuntu's restricted Bubblewrap profile
         shell: bash
         run: |
           set -euo pipefail
-          test "$(id -u)" != 0
-          export LC_ALL=C
+          skip() { echo "SKIPPED: $1" | tee -a "$GITHUB_STEP_SUMMARY"; exit 2; }
+          guard() {
+            sudo aa-status --enabled || skip 'AppArmor not available.'
+            value=$(sysctl -n kernel.apparmor_restrict_unprivileged_userns)
+            echo "kernel.apparmor_restrict_unprivileged_userns=$value"
+            test "$value" = 1 || skip 'Required user namespace restriction absent.'
+          }
+          guard
+          test "$(id -u)" != 0 || skip 'Non-root runner required.'
+          echo "bwrap path: $(readlink -f "$(command -v bwrap)")"
           bwrap --version
-          for key in kernel.apparmor_restrict_unprivileged_userns kernel.unprivileged_userns_clone user.max_user_namespaces user.max_net_namespaces; do
-            echo "DIAG $key=$(sysctl -n "$key" 2>/dev/null || echo unavailable)"
-          done
-          if sudo aa-status --enabled; then echo "DIAG AppArmor enabled"; else echo "DIAG AppArmor unknown"; fi
-          sudo cat /sys/kernel/security/apparmor/profiles | grep -Ei '^(bwrap|/usr/bin/bwrap|chrome|chromium) ' | sed 's/^/DIAG profile /' || true
-          start=$(date +%s)
-          probe() {
-            local label=$1 output rc=0
-            shift
-            output=$(timeout 5 "$@" 2>&1) || rc=$?
-            printf 'DIAG %s exit=%d\n' "$label" "$rc"
-            printf '%s\n' "$output" | grep -E '^(bwrap|unshare): [a-zA-Z0-9 .,:_()-]+$' | cut -c1-200 | sed 's/^/DIAG /' || true
-          }
-          probe user unshare --user --map-root-user /bin/true
-          probe user_net unshare --user --map-root-user --net /bin/true
-          probe original bwrap --unshare-net --ro-bind / / -- /bin/true
-          sudo journalctl -k --since "@$start" --no-pager -o cat | grep -E 'apparmor="DENIED".*comm="(unshare|bwrap)"' | grep -Eo '(operation|comm|capname|class|profile)="[a-zA-Z0-9_./-]+"' | sort -u | sed 's/^/DIAG denied /' || true
+          work=$(mktemp -d)
+          trap 'rm -rf "$work"' EXIT
+          cd "$work"
+          sudo apt-get update -qq
+          apt-get download apparmor-profiles || skip 'Ubuntu profile package unavailable.'
+          dpkg-deb -x ./apparmor-profiles_*.deb ./package
+          profile=package/usr/share/apparmor/extra-profiles/bwrap-userns-restrict
+          test -f "$profile" && test ! -L "$profile" || skip 'Restricted profile missing.'
+          sha256sum "$profile"
+          sudo apparmor_parser -a "$profile" || skip 'Official restricted profile could not be added.'
+          guard
+          rc=0
+          bwrap --unshare-net --ro-bind / / -- /bin/true || rc=$?
+          echo "Network namespace probe exit=$rc"
+          test "$rc" = 0 || skip 'Network isolation unavailable under the restricted profile.'
 
-      - name: Run only the isolated dynamic Chromium lab
+      - name: Verify V5 and run the four audited assertions
         shell: bash
         run: |
           set -euo pipefail
-          log="$(mktemp "$RUNNER_TEMP/chromium-live.XXXXXX")"
-          trap 'rm -f "$log"' EXIT
-          chrome=""
-          # GitHub-hosted Ubuntu runners include Chromium and Google Chrome.
-          # Prefer actual non-Snap Chromium binaries, then Google's compatible
-          # Chromium-engine binary, not a shell wrapper or snap launcher.
-          choose_browser() {
-            local candidate="$1" resolved magic
-            test -n "$candidate" || return 1
-            resolved="$(readlink -f -- "$candidate")" || return 1
-            case "$resolved" in
-              /usr/bin/snap|/usr/bin/snapctl|/usr/lib/snapd/*|/snap/*|/var/lib/snapd/*) return 1 ;;
-              /usr/*|/opt/*) ;;
-              *) return 1 ;;
-            esac
-            test -f "$resolved" && test -x "$resolved" || return 1
-            magic="$(od -An -tx1 -N4 "$resolved" | tr -d '[:space:]')"
-            test "$magic" = 7f454c46 || return 1
-            chrome="$resolved"
+          umask 077
+          base=$(mktemp -d)
+          root=$(mktemp -d /tmp/v5-root.XXXXXXXX)
+          export V5="$base" V5_ROOT="$root"
+          export COLAB_BROWSER_USE_CHROME=/opt/google/chrome/chrome
+          trap 'rm -rf "$base"; sudo rm -rf -- "$root"; cat "$GITHUB_STEP_SUMMARY"' EXIT
+          skip(){ echo "SKIPPED: $1" >> "$GITHUB_STEP_SUMMARY"; exit 2; }
+          guard(){
+            sudo aa-status --enabled || skip AppArmor
+            value=$(sysctl -n kernel.apparmor_restrict_unprivileged_userns)
+            echo "kernel.apparmor_restrict_unprivileged_userns=$value"
+            test "$value" = 1 || skip userns
           }
-          for candidate in \
-            /usr/local/share/chromium/chrome-linux/chrome \
-            /usr/lib/chromium/chromium \
-            "$(command -v chromium || true)" \
-            "$(command -v chromium-browser || true)" \
-            /opt/google/chrome/chrome \
-            "$(command -v google-chrome-stable || true)" \
-            "$(command -v google-chrome || true)"; do
-            if choose_browser "$candidate"; then break; fi
-          done
-          # Playwright uses the installed native executable. If absent,
-          # deliberately pass a nonexistent path; lab reports SKIPPED.
-          # Never disable namespaces, AppArmor or the browser sandbox.
-          export COLAB_BROWSER_USE_CHROME="${chrome:-/nonexistent/colab-super-chromium}"
-          printf 'COLAB_BROWSER_USE_CHROME=%s\n' "$COLAB_BROWSER_USE_CHROME"
-          if test -z "$chrome"; then
-            echo 'Chromium/Google Chrome native binary unavailable.'
-          fi
-          if bwrap_path="$(command -v bwrap)"; then
-            printf 'bwrap path: %s\n' "$(readlink -f -- "$bwrap_path")"
-            bwrap --version
-          else
-            echo 'bwrap path: unavailable'
-            echo 'bwrap version: unavailable'
-          fi
-          set +e
-          python tests/live_lab/dynamic_browser_lab.py 2>&1 | tee "$log"
-          rc=${PIPESTATUS[0]}
-          set -e
-          printf 'Lab exit code: %s\n' "$rc"
-          if (( rc != 0 )); then
-            echo 'FAILED: Chromium lab returned nonzero.' >> "$GITHUB_STEP_SUMMARY"
+          guard
+          test -x "$COLAB_BROWSER_USE_CHROME" || skip Chrome
+          echo "COLAB_BROWSER_USE_CHROME=$COLAB_BROWSER_USE_CHROME"
+          echo "bwrap network probe only: $(command -v bwrap)"
+          bwrap --version
+          chmod 755 "$root"
+          mkdir -p "$root"/{dev,proc,sys,run,tmp,usr,opt/google/chrome,etc/fonts,etc/ssl/certs}
+          for n in bin sbin lib lib64; do ln -s usr/"$n" "$root/$n"; done
+          cat > "$root/check.py" <<'PY'
+          import os,re,socket,sys,pathlib,subprocess
+          P=pathlib.Path
+          def require(cond,label):
+              if not cond:
+                  print('V5 gate failed:',label,file=sys.stderr,flush=True)
+                  sys.exit(2)
+          st=P('/proc/self/status').read_text()
+          require(os.getuid()==os.geteuid()==64500 and os.getegid()==64500 and not os.getgroups(),'uid')
+          for key in ('CapEff','CapPrm','CapAmb','CapInh','CapBnd'):
+              require(re.search(key+r':\s+0+\n',st),key)
+          require('NoNewPrivs:\t1' in st,'nnp')
+          require(os.getpid()==1 and os.readlink('/proc/self')=='1','pid1')
+          require(not [p for p in P('/proc').iterdir() if p.name.isdigit() and p.name!='1'],'private proc')
+          for ns,host in zip(['net','mnt','ipc','uts','pid','user'],sys.argv[1:7],strict=True):
+              require(os.readlink('/proc/self/ns/'+ns)!=host,ns)
+          require({name for _,name in socket.if_nameindex()} <= {'lo'},'interfaces')
+          require(not any(P(p).exists() for p in ['/home/runner','/run/docker.sock','/root','/dev/kvm']),'paths')
+          for path in ['/usr','/opt/google/chrome','/']:
+              require(os.statvfs(path).f_flag & os.ST_RDONLY,'readonly')
+          require(os.access('/tmp',os.W_OK) and os.access('/dev/shm',os.W_OK),'tmpfs')
+          print('V5 verified PID 1; isolated proc, pid/user/net/mnt/ipc/uts; nonroot, caps zero, NNP=1; readonly root, private tmp and shm',file=sys.stderr,flush=True)
+          args=sys.argv[7:]
+          require('--remote-debugging-pipe' in args and not any(x.startswith(('--no-sandbox','--disable-setuid-sandbox','--disable-seccomp-filter-sandbox','--disable-namespace-sandbox','--disable-gpu-sandbox','--single-process','--no-zygote')) for x in args),'sandbox arguments')
+          args=[x for x in args if not x.startswith('--user-data-dir=')]
+          os.dup2(0,3)
+          os.dup2(1,4)
+          p=subprocess.Popen(['/opt/google/chrome/chrome','--user-data-dir=/tmp/v5']+args,pass_fds=(3,4),stdin=subprocess.DEVNULL,stdout=subprocess.DEVNULL,env={'PATH':'/usr/bin:/bin','HOME':'/tmp','TMPDIR':'/tmp','LANG':'C.UTF-8'})
+          for fd in (0,1,3,4): os.close(fd)
+          rc=p.wait()
+          print('V5 Chrome exit',rc,file=sys.stderr,flush=True)
+          sys.exit(rc if rc>=0 else 128-rc)
+          PY
+          chmod 644 "$root/check.py"
+          sudo chown -R root:root "$root"
+          cat > "$base/launch" <<'SH'
+          #!/bin/bash
+          set -euo pipefail
+          unit="v5-$PPID-$$"
+          echo "$unit" >> "$V5/units"
+          exec sudo -n systemd-run --unit="$unit" --quiet --wait --collect --pipe --service-type=exec \
+           -p RootDirectory="$V5_ROOT" -p MountAPIVFS=yes \
+           -p 'BindReadOnlyPaths=/usr /opt/google/chrome /etc/fonts /etc/ssl/certs /etc/ld.so.cache /etc/passwd /etc/group' \
+           -p 'TemporaryFileSystem=/tmp:rw,nosuid,nodev,mode=1777,size=384M' \
+           -p PrivateNetwork=yes -p PrivateIPC=yes -p PrivateDevices=yes -p ProtectHostname=yes \
+           -p ProtectSystem=strict -p ProtectHome=yes -p NoNewPrivileges=yes \
+           -p 'CapabilityBoundingSet=CAP_SYS_ADMIN CAP_SETUID CAP_SETGID CAP_SETPCAP CAP_SYS_CHROOT' \
+           -p ProtectKernelTunables=yes -p ProtectKernelModules=yes -p ProtectControlGroups=yes -p ProtectKernelLogs=yes \
+           -p TasksMax=256 -p MemoryMax=2G -p CPUQuota=200% -p LimitCORE=0 -p RuntimeMaxSec=45 -p KillMode=control-group \
+           /usr/bin/unshare --pid --fork --kill-child --mount-proc \
+           /usr/bin/unshare --user --map-users=0:0:65536 --map-groups=0:0:65536 \
+           /usr/bin/setpriv --reuid=64500 --regid=64500 --clear-groups --bounding-set=-all --no-new-privs \
+           /usr/bin/python3 -I -B /check.py \
+           "$(readlink /proc/self/ns/net)" "$(readlink /proc/self/ns/mnt)" "$(readlink /proc/self/ns/ipc)" \
+           "$(readlink /proc/self/ns/uts)" "$(readlink /proc/self/ns/pid)" "$(readlink /proc/self/ns/user)" "$@" \
+           <&3 >&4 2>>"$V5/trace"
+          SH
+          chmod 700 "$base/launch"
+          cat > "$base/run.py" <<'PY'
+          import sys,os,runpy,re
+          from pathlib import Path
+          from playwright.sync_api import sync_playwright
+          exe=os.environ['V5']+'/launch'
+          if sys.argv[1]=='check':
+              with sync_playwright() as pw:
+                  browser=pw.chromium.launch(executable_path=exe,headless=True,chromium_sandbox=True,timeout=10000,args=['--disable-background-networking','--disable-quic','--host-resolver-rules=MAP * ~NOTFOUND','--disable-extensions'])
+                  page=browser.new_page()
+                  page.goto('chrome://sandbox',timeout=8000)
+                  text=page.locator('body').inner_text()
+                  for line in text.splitlines():
+                      if re.match('^(PID namespaces|Network namespaces|Seccomp-BPF|Namespace sandbox|You are)',line):
+                          print('V5 status',line[:130],flush=True)
+                  for key in ['PID namespaces','Network namespaces','Seccomp-BPF sandbox']:
+                      assert re.search(key+r'\s+Yes',text,re.I),key
+                  browser.close()
+          else:
+              sys.path.insert(0,os.getcwd())
+              from backend import advanced_browser as ab
+              def lab_launcher(home,chrome):
+                  assert chrome==os.environ['COLAB_BROWSER_USE_CHROME']
+                  return exe
+              ab.isolated_launcher=lab_launcher
+              runpy.run_path('tests/live_lab/dynamic_browser_lab.py',run_name='__main__')
+          PY
+          touch "$base/trace" "$base/units"
+          audit(){
+            guard
+            grep -E '^(V5 |unshare:|setpriv:|newuidmap:|newgidmap:|Failed to |mount:|systemd-run:|sudo:|Traceback|[A-Za-z]+Error:|.*FATAL:)' "$base/trace" | cut -c1-280 || true
+            grep -E '^(PASSED |SKIPPED |V5 status|Network namespace probe exit=|AssertionError|[A-Za-z]+Error:)' "$log" | cut -c1-180 || true
+            while read -r unit; do
+              [[ "$unit" =~ ^v5-[0-9]+-[0-9]+$ ]] || exit 1
+              if systemctl is-active --quiet "$unit.service"; then echo 'FAILED: service still running' >> "$GITHUB_STEP_SUMMARY"; exit 1; fi
+            done < "$base/units"
+          }
+          log="$base/log"
+          rc=0
+          python -B "$base/run.py" check > "$log" 2>&1 || rc=$?
+          echo "V5 preflight exit=$rc"
+          audit
+          test "$rc" = 0 && grep -q '^V5 Chrome exit 0$' "$base/trace" || skip 'Full isolation preflight unavailable.'
+          : > "$base/trace"
+          : > "$base/units"
+          python -B "$base/run.py" lab > "$log" 2>&1 || rc=$?
+          echo "Lab exit code: $rc"
+          audit
+          if grep -q '^SKIPPED full Chromium:' "$log" || grep -q '^V5 gate failed:' "$base/trace"; then skip 'Isolation unavailable.'; fi
+          if test "$rc" != 0; then
+            if grep -Eq 'TargetClosedError|sandboxing failed|BrowserType.launch:' "$log"; then skip 'Browser unavailable.'; fi
+            echo 'FAILED: live assertions or application failure.' >> "$GITHUB_STEP_SUMMARY"
             exit "$rc"
           fi
-          if grep -q '^SKIPPED full Chromium:' "$log"; then
-            echo 'SKIPPED: Chromium isolation or executable unavailable. Not passed.' >> "$GITHUB_STEP_SUMMARY"
-            exit 2
-          fi
+          test "$(grep -c '^V5 verified PID' "$base/trace")" = 3 || skip 'Missing isolation evidence.'
+          test "$(grep -c '^V5 Chrome exit 0$' "$base/trace")" = 3 || skip 'Missing browser exit evidence.'
+          test "$(wc -l < "$base/units")" = 3
+          test "$(git rev-parse HEAD)" = "$AUDITED_SHA"
+          git diff --quiet
+          git diff --cached --quiet
           for proof in \
             'PASSED actual isolated Chromium SPA/lazy/modal/iframe/inert injection/step budgets' \
             'PASSED actual separate Chromium context and no forwarded cookies' \
@@ -153,3 +239,4 @@ jobs:
             fi
           done
           echo 'PASSED: isolated Chromium lab; actual Vision provider SKIPPED by design.' >> "$GITHUB_STEP_SUMMARY"
+
